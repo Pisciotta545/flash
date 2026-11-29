@@ -160,6 +160,18 @@ abstract class AppLocalizations {
   /// **'Error en la transferencia'**
   String get statusTransferError;
 
+  /// No description provided for @statusShareFailed.
+  ///
+  /// In es, this message translates to:
+  /// **'No se pudieron cargar los archivos compartidos'**
+  String get statusShareFailed;
+
+  /// No description provided for @statusSendFailed.
+  ///
+  /// In es, this message translates to:
+  /// **'No se pudo enviar \"{name}\". Revisá que el receptor siga activo en la misma Wi-Fi.'**
+  String statusSendFailed(String name);
+
   /// No description provided for @statusWebActive.
   ///
   /// In es, this message translates to:

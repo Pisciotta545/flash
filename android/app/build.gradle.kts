@@ -71,8 +71,60 @@ android {
             )
         }
     }
+
 }
 
 flutter {
     source = "../.."
 }
+
+// --------------------------------------------------------------------------
+// Nombrado de artefactos de distribución (regla: <NombreApp>-v<versión>.apk).
+//
+// Flutter necesita que el APK quede en build/app/outputs/flutter-apk/ con su
+// nombre por defecto (app-debug.apk / app-release.apk): `flutter build apk`,
+// `flutter run` y `flutter install` buscan ese nombre exacto y fallan si no
+// está, así que NO se toca outputFileName ni se interviene assembleDebug/
+// assembleRelease. En su lugar, estas tareas corren DESPUÉS del build normal
+// y dejan una copia con el nombre correcto en build/app/outputs/dist/.
+//
+// Uso (desde android/, luego de un build normal):
+//   flutter build apk --debug   &&  ./gradlew packageDistDebug
+//   flutter build apk --release &&  ./gradlew packageDistRelease
+// --------------------------------------------------------------------------
+
+val appDisplayName = "Transferencias Flash"
+
+// Lee la versión desde pubspec.yaml (nunca hardcodeada) y descarta el build
+// number (todo lo que sigue al "+"), igual que versionName en Flutter.
+fun readPubspecVersionName(): String {
+    val pubspecFile = rootProject.file("../pubspec.yaml")
+    val versionLine = pubspecFile.readLines().first { it.trim().startsWith("version:") }
+    return versionLine.substringAfter("version:").trim().substringBefore("+").trim()
+}
+
+fun registerPackageDistTask(taskName: String, assembleTaskName: String, sourceApkName: String, nameSuffix: String) {
+    tasks.register(taskName) {
+        group = "distribution"
+        description = "Copia el APK ya generado por $assembleTaskName con el nombre final de distribución."
+        dependsOn(assembleTaskName)
+        doLast {
+            val sourceApk = layout.buildDirectory.file("outputs/flutter-apk/$sourceApkName").get().asFile
+            if (!sourceApk.exists()) {
+                throw GradleException(
+                    "No se encontró $sourceApk. Corré primero 'flutter build apk' " +
+                        "(o flutter run/install) para generar el APK antes de usar $taskName."
+                )
+            }
+            val versionName = readPubspecVersionName()
+            val distDir = layout.buildDirectory.dir("outputs/dist").get().asFile
+            distDir.mkdirs()
+            val targetApk = File(distDir, "$appDisplayName-v$versionName$nameSuffix.apk")
+            sourceApk.copyTo(targetApk, overwrite = true)
+            println("Generado: ${targetApk.absolutePath}")
+        }
+    }
+}
+
+registerPackageDistTask("packageDistDebug", "assembleDebug", "app-debug.apk", "-debug")
+registerPackageDistTask("packageDistRelease", "assembleRelease", "app-release.apk", "")

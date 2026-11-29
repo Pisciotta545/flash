@@ -48,6 +48,15 @@ class AppLocalizationsEs extends AppLocalizations {
   String get statusTransferError => 'Error en la transferencia';
 
   @override
+  String get statusShareFailed =>
+      'No se pudieron cargar los archivos compartidos';
+
+  @override
+  String statusSendFailed(String name) {
+    return 'No se pudo enviar \"$name\". Revisá que el receptor siga activo en la misma Wi-Fi.';
+  }
+
+  @override
   String get statusWebActive =>
       'Modo Web activo 🌐\nQue el otro equipo abra el navegador web';
 

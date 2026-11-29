@@ -10,6 +10,8 @@
   "statusSavedToDownloads": "Salvo em Downloads/Flash!",
   "statusSaveFailed": "Recebido, mas não foi possível salvar: {error}",
   "statusTransferError": "Erro na transferência",
+  "statusShareFailed": "Não foi possível carregar os arquivos compartilhados",
+  "statusSendFailed": "Não foi possível enviar \"{name}\". Verifique se o receptor ainda está ativo na mesma Wi-Fi.",
   "statusWebActive": "Modo Web ativo 🌐\nPeça para o outro aparelho abrir o navegador",
   "statusWebDownloading": "O outro aparelho está baixando {file}...",
   "statusDownloadDone": "Download concluído!",

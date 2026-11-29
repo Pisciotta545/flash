@@ -9,7 +9,6 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:nsd/nsd.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'gallery.dart';
@@ -287,7 +286,6 @@ class _FlashHomePageState extends State<FlashHomePage> {
   Discovery? discovery;
   ServerSocket? serverSocket;
   HttpServer? webServer;
-  StreamSubscription? _intentDataStreamSubscription;
 
   List<Service> foundDevices = [];
   bool isReceptor = false;
@@ -310,6 +308,10 @@ class _FlashHomePageState extends State<FlashHomePage> {
 
   // G4: carpeta donde agrupar lo que llegue por Modo Web ("" = sin carpeta).
   final TextEditingController webFolderController = TextEditingController();
+
+  // Protección contra reentrada: evita que tocar el dispositivo dos veces
+  // durante un envío dispare el proceso por duplicado (ver Bug 1).
+  bool _sending = false;
 
   // Reintentos automáticos por archivo antes de marcar la tarea en error.
   static const int _maxSendAttempts = 3;
@@ -349,6 +351,7 @@ class _FlashHomePageState extends State<FlashHomePage> {
       Future.delayed(const Duration(seconds: 2), () {
         if (mounted) Updater.checkForUpdates(context, silent: true);
       });
+      _takeSharedFiles();
     });
   }
 
@@ -526,53 +529,66 @@ class _FlashHomePageState extends State<FlashHomePage> {
 
   @override
   void dispose() {
-    _intentDataStreamSubscription?.cancel();
     webFolderController.dispose();
     _setWakelock(false); // U2
     super.dispose();
   }
 
-  // --- CONFIGURAR EL MENÚ COMPARTIR (CORREGIDO) ---
+  // --- CONFIGURAR EL MENÚ COMPARTIR (nativo, sin receive_sharing_intent) ---
+  // B2: MainActivity.kt avisa por este mismo canal cuando llega un nuevo
+  // intent de compartir mientras la app ya está abierta.
   void setupShareIntent() {
-    // Escuchador con .instance para versiones nuevas del paquete
-    _intentDataStreamSubscription = ReceiveSharingIntent.instance
-        .getMediaStream()
-        .listen((List<SharedMediaFile> value) {
-          handleSharedFiles(value);
-        }, onError: (err) {});
-
-    ReceiveSharingIntent.instance.getInitialMedia().then((
-      List<SharedMediaFile> value,
-    ) {
-      handleSharedFiles(value);
+    _storageChannel.setMethodCallHandler((call) async {
+      if (call.method == 'sharedFilesAvailable') {
+        await _takeSharedFiles();
+      }
+      return null;
     });
   }
 
-  Future<void> handleSharedFiles(List<SharedMediaFile> files) async {
-    if (files.isEmpty) return;
+  /// B2: le pide al lado nativo los archivos del intent de compartir pendiente
+  /// (si hay) ya copiados a caché con rutas reales, y los carga como tareas.
+  Future<void> _takeSharedFiles() async {
+    if (!Platform.isAndroid) return;
     setState(() => _isPreparingFiles = true); // overlay: no queda "tildada"
     try {
-      // length() async en vez de lengthSync(): no bloquea el hilo de UI mientras
-      // se calcula el tamaño de cada archivo compartido.
-      final newTasks = <TransferTask>[];
-      for (final f in files) {
-        int size = 0;
-        try {
-          size = await File(f.path).length();
-        } catch (_) {}
-        newTasks.add(
-          TransferTask(name: f.path.split('/').last, path: f.path, size: size),
-        );
+      final result = await _storageChannel.invokeMapMethod<String, dynamic>(
+        'takeSharedFiles',
+      );
+      final rawFiles = (result?['files'] as List?) ?? const [];
+      final failed = (result?['failed'] as num?)?.toInt() ?? 0;
+      if (rawFiles.isEmpty) {
+        if (failed > 0 && mounted) {
+          setState(() => statusMessage = _t.statusShareFailed);
+        }
+        return;
+      }
+
+      if (isReceptor || isWebMode) {
+        await resetState();
       }
       if (!mounted) return;
+
+      final newTasks = rawFiles.map((f) {
+        final m = f as Map;
+        return TransferTask(
+          name: m['name'] as String,
+          path: m['path'] as String,
+          size: (m['size'] as num).toInt(),
+        );
+      }).toList();
+
       setState(() {
         tasks = newTasks;
-        statusMessage = _t.statusFilesLoaded;
+        statusMessage = failed > 0 ? _t.statusShareFailed : _t.statusFilesLoaded;
       });
+      if (!isScanning) startScanning();
+    } catch (e) {
+      debugPrint('Error al retirar archivos compartidos: $e');
+      if (mounted) setState(() => statusMessage = _t.statusShareFailed);
     } finally {
       if (mounted) setState(() => _isPreparingFiles = false);
     }
-    startScanning();
   }
 
   // --- AJUSTES Y MEMORIA ---
@@ -1377,51 +1393,69 @@ class _FlashHomePageState extends State<FlashHomePage> {
     int targetPort, {
     String? peerName,
   }) async {
-    // Recordar el destino para poder reintentar una tarea que falle (botón de
-    // reintento en la lista) y mostrarlo en la galería.
-    _lastTargetHost = targetHost;
-    _lastTargetName = (peerName != null && peerName.trim().isNotEmpty)
-        ? peerName.trim()
-        : targetHost;
-    _lastTargetPort = targetPort;
-
-    bool hasPending = tasks.any(
-      (t) => t.status == 'waiting' || t.status == 'error',
-    );
-
-    if (!hasPending) {
-      setState(() => _isPreparingFiles = true); // overlay: no queda "tildada"
-      FilePickerResult? result;
-      try {
-        result = await FilePicker.platform.pickFiles(allowMultiple: true);
-      } finally {
-        if (mounted) setState(() => _isPreparingFiles = false);
-      }
-      if (result == null) return;
-      final picked = result.files;
-      setState(() {
-        tasks = picked
-            .map((f) => TransferTask(name: f.name, path: f.path!, size: f.size))
-            .toList();
-        statusMessage = _t.statusPreparingSend;
-      });
-      await Future.delayed(const Duration(milliseconds: 200));
-    }
-
-    // G4: pedir un nombre opcional para la transferencia. Ese nombre crea una
-    // carpeta en el receptor y agrupa el envío en la galería de ambos equipos.
-    if (!mounted) return;
-    _transferFolder = await _askFolderName();
-
-    _setWakelock(true); // U2: pantalla encendida mientras se envía
+    // Protección contra reentrada: tocar el dispositivo dos veces mientras ya
+    // hay un envío en curso no debe duplicar el proceso.
+    if (_sending) return;
+    _sending = true;
     try {
-      for (var task in tasks) {
-        if (task.status == 'done') continue;
-        await _sendTaskWithRetries(task, targetHost, targetPort);
+      // Recordar el destino para poder reintentar una tarea que falle (botón de
+      // reintento en la lista) y mostrarlo en la galería.
+      _lastTargetHost = targetHost;
+      _lastTargetName = (peerName != null && peerName.trim().isNotEmpty)
+          ? peerName.trim()
+          : targetHost;
+      _lastTargetPort = targetPort;
+
+      bool hasPending = tasks.any(
+        (t) => t.status == 'waiting' || t.status == 'error',
+      );
+
+      if (!hasPending) {
+        setState(() => _isPreparingFiles = true); // overlay: no queda "tildada"
+        FilePickerResult? result;
+        try {
+          result = await FilePicker.platform.pickFiles(allowMultiple: true);
+        } finally {
+          if (mounted) setState(() => _isPreparingFiles = false);
+        }
+        if (result == null) return;
+        final picked = result.files;
+        setState(() {
+          tasks = picked
+              .map(
+                (f) => TransferTask(name: f.name, path: f.path!, size: f.size),
+              )
+              .toList();
+          statusMessage = _t.statusPreparingSend;
+        });
+        await Future.delayed(const Duration(milliseconds: 200));
       }
-      setState(() => statusMessage = _t.statusTransfersDone);
+
+      // G4: pedir un nombre opcional para la transferencia. Ese nombre crea una
+      // carpeta en el receptor y agrupa el envío en la galería de ambos equipos.
+      if (!mounted) return;
+      _transferFolder = await _askFolderName();
+
+      _setWakelock(true); // U2: pantalla encendida mientras se envía
+      try {
+        bool anyError = false;
+        for (var task in tasks) {
+          if (task.status == 'done') continue;
+          final ok = await _sendTaskWithRetries(task, targetHost, targetPort);
+          if (!ok) anyError = true;
+        }
+        if (mounted) {
+          setState(() {
+            statusMessage = anyError
+                ? _t.statusTransferError
+                : _t.statusTransfersDone;
+          });
+        }
+      } finally {
+        _setWakelock(false); // U2: liberar al terminar el envío
+      }
     } finally {
-      _setWakelock(false); // U2: liberar al terminar el envío
+      _sending = false;
     }
   }
 
@@ -1460,11 +1494,18 @@ class _FlashHomePageState extends State<FlashHomePage> {
         await _recordSent(task); // G4: historial de enviados
         if (mounted) setState(() {});
         return true;
-      } catch (_) {
-        // Sigue reintentando mientras queden intentos.
+      } catch (e) {
+        // Loguear en vez de tragarse el error en silencio; sigue reintentando
+        // mientras queden intentos.
+        debugPrint('Error al enviar "${task.name}" (intento $attempt): $e');
       }
     }
-    if (mounted) setState(() => task.status = 'error');
+    if (mounted) {
+      setState(() {
+        task.status = 'error';
+        statusMessage = _t.statusSendFailed(task.name);
+      });
+    }
     return false;
   }
 
@@ -1474,7 +1515,11 @@ class _FlashHomePageState extends State<FlashHomePage> {
         ? "Usuario Flash"
         : nameController.text.trim();
 
-    final socket = await Socket.connect(host, port);
+    final socket = await Socket.connect(
+      host,
+      port,
+      timeout: const Duration(seconds: 6),
+    );
     try {
       socket.setOption(SocketOption.tcpNoDelay, true); // V2
       final file = File(task.path);
@@ -1496,6 +1541,11 @@ class _FlashHomePageState extends State<FlashHomePage> {
           final chunk = await raf.read(_sendBlockSize);
           if (chunk.isEmpty) break;
           socket.add(chunk);
+          // Backpressure real: esperar a que el chunk salga de verdad antes de
+          // contarlo como enviado y pedir el siguiente. Sin esto la barra de
+          // progreso salta a 100% aunque la red siga mandando datos, y un
+          // cuelgue de red no se detecta.
+          await socket.flush().timeout(const Duration(seconds: 20));
           task.addBytes(chunk.length); // V1: progreso con throttle
         }
       } finally {
@@ -1503,9 +1553,11 @@ class _FlashHomePageState extends State<FlashHomePage> {
       }
 
       await socket.flush();
-      await Future.delayed(const Duration(milliseconds: 100));
+      await socket.close().timeout(const Duration(seconds: 5));
     } finally {
-      await socket.close();
+      // destroy() en vez de close(): libera el file descriptor también si hubo
+      // una excepción y el socket quedó en un estado raro.
+      socket.destroy();
     }
   }
 

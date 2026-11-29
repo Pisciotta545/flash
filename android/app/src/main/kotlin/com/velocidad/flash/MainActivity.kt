@@ -16,6 +16,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 
 /// G3 + tarjeta SD + carpetas con nombre: guarda los archivos recibidos sin
 /// necesitar MANAGE_EXTERNAL_STORAGE. Por defecto van a Descargas/Flash
@@ -43,11 +44,21 @@ class MainActivity : FlutterActivity() {
     // MethodChannel.Result en espera del resultado del selector de carpeta.
     private var pendingPickResult: MethodChannel.Result? = null
 
+    // Canal nativo (el mismo que ya se usa para guardado/compartir) para avisar a
+    // Flutter cuando llega un nuevo intent de compartir (ver B2).
+    private var channel: MethodChannel? = null
+
+    // Intent de compartir (ACTION_SEND/ACTION_SEND_MULTIPLE) pendiente de que
+    // Flutter lo "retire" vía "takeSharedFiles" (ver B2).
+    private var pendingShare: Intent? = null
+
     private fun prefs() = applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        val methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        channel = methodChannel
+        methodChannel
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "saveIncoming" -> {
@@ -154,9 +165,156 @@ class MainActivity : FlutterActivity() {
                         releaseSavedTree()
                         result.success(currentSaveLabel())
                     }
+                    // B2: Flutter "retira" el intent de compartir pendiente (si hay) y
+                    // los archivos quedan copiados a caché, con rutas reales.
+                    "takeSharedFiles" -> {
+                        val i = pendingShare
+                        pendingShare = null
+                        if (i == null) {
+                            result.success(mapOf("files" to emptyList<Map<String, Any>>(), "failed" to 0))
+                        } else {
+                            Thread {
+                                try {
+                                    val res = copySharedToCache(i)
+                                    runOnUiThread { result.success(res) }
+                                } catch (e: Exception) {
+                                    runOnUiThread { result.error("SHARE_IN_FAILED", e.message, null) }
+                                }
+                            }.start()
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
+
+        // B2: si la app se abrió desde el selector "Compartir", guardar el intent
+        // para que Flutter lo retire cuando esté listo. Se descarta si viene de
+        // "Recientes" (reabrir la app no debe reprocesar el share).
+        val initial = intent
+        if (isShareIntent(initial) &&
+            (initial.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            pendingShare = initial
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (isShareIntent(intent)) {
+            setIntent(intent)
+            pendingShare = intent
+            channel?.invokeMethod("sharedFilesAvailable", null)
+        }
+    }
+
+    private fun isShareIntent(i: Intent): Boolean {
+        return i.action == Intent.ACTION_SEND || i.action == Intent.ACTION_SEND_MULTIPLE
+    }
+
+    /// URIs compartidos por el intent: EXTRA_STREAM (simple o lista) y, si queda
+    /// vacío, lo que haya en el clipData.
+    private fun sharedUris(i: Intent): List<Uri> {
+        val result = ArrayList<Uri>()
+        when (i.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) result.add(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (uris != null) result.addAll(uris)
+            }
+        }
+        if (result.isEmpty()) {
+            val clip = i.clipData
+            if (clip != null) {
+                for (idx in 0 until clip.itemCount) {
+                    val uri = clip.getItemAt(idx).uri
+                    if (uri != null) result.add(uri)
+                }
+            }
+        }
+        return result.distinct()
+    }
+
+    /// Copia los archivos compartidos (content:// o file://) a una carpeta nueva
+    /// en caché, con sus rutas/nombres reales. Hace housekeeping de carpetas
+    /// anteriores con más de 24hs de antigüedad.
+    private fun copySharedToCache(i: Intent): Map<String, Any> {
+        val base = File(cacheDir, "shared_in")
+        val dir = File(base, System.currentTimeMillis().toString())
+        dir.mkdirs()
+
+        // Housekeeping: borrar carpetas viejas (best-effort), salvo la que se crea ahora.
+        try {
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            base.listFiles()?.forEach { child ->
+                if (child.absolutePath != dir.absolutePath && child.lastModified() < cutoff) {
+                    try {
+                        child.deleteRecursively()
+                    } catch (_: Exception) {
+                        // Best-effort: si falla, se intenta de nuevo la próxima vez.
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort.
+        }
+
+        val files = ArrayList<Map<String, Any>>()
+        var failed = 0
+        val uris = sharedUris(i)
+        for ((idx, uri) in uris.withIndex()) {
+            try {
+                val file = copyUriTo(uri, dir, idx)
+                files.add(mapOf("path" to file.absolutePath, "name" to file.name, "size" to file.length()))
+            } catch (_: Exception) {
+                failed++
+            }
+        }
+        return mapOf("files" to files, "failed" to failed)
+    }
+
+    /// Copia un URI compartido (content:// o file://) a [dir], devolviendo el File
+    /// creado con su nombre real (con extensión cuando se puede determinar).
+    private fun copyUriTo(uri: Uri, dir: File, idx: Int): File {
+        if (uri.scheme == "file") {
+            val src = File(uri.path!!)
+            val dest = File(dir, src.name)
+            FileInputStream(src).use { input ->
+                FileOutputStream(dest).use { output -> input.copyTo(output, 1 shl 16) }
+            }
+            return dest
+        }
+
+        var name = queryDisplayName(uri)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: "archivo_${System.currentTimeMillis()}_$idx"
+        if (!name.contains('.')) {
+            val ext = MimeTypeMap.getSingleton()
+                .getExtensionFromMimeType(applicationContext.contentResolver.getType(uri) ?: "")
+            if (!ext.isNullOrEmpty()) name = "$name.$ext"
+        }
+        name = name.replace('/', '_').replace('\\', '_')
+
+        var dest = File(dir, name)
+        if (dest.exists()) dest = File(dir, "${idx}_$name")
+
+        val input = applicationContext.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("No se pudo abrir el archivo compartido")
+        input.use { inp ->
+            FileOutputStream(dest).use { output -> inp.copyTo(output, 1 shl 16) }
+        }
+        return dest
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
