@@ -70,11 +70,17 @@ class MainActivity : FlutterActivity() {
                             result.error("ARGS", "tempPath y fileName son obligatorios", null)
                             return@setMethodCallHandler
                         }
-                        try {
-                            result.success(saveIncoming(tempPath, fileName, subFolder))
-                        } catch (e: Exception) {
-                            result.error("SAVE_FAILED", e.message, null)
-                        }
+                        // El guardado (vía SAF o MediaStore) puede tardar con archivos
+                        // grandes: en un hilo aparte para no competir con otro guardado
+                        // simultáneo en el hilo principal (evita ENOENT por carreras).
+                        Thread {
+                            try {
+                                val res = saveIncoming(tempPath, fileName, subFolder)
+                                runOnUiThread { result.success(res) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SAVE_FAILED", e.message, null) }
+                            }
+                        }.start()
                     }
                     // G4: comparte uno o varios archivos (content:// o rutas) con el
                     // selector del sistema (ACTION_SEND / ACTION_SEND_MULTIPLE).

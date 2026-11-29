@@ -114,17 +114,30 @@ class TransferTask {
 
   double progress; // última fracción conocida (para lecturas puntuales)
 
+  // Identificador estable de la transferencia (se mantiene entre reintentos,
+  // ya que estos reutilizan el mismo objeto TransferTask vía reset()). El
+  // receptor lo usa para deduplicar reconexiones del mismo envío.
+  final String transferId;
+
   TransferTask({
     required this.name,
     required this.path,
     required this.size,
     this.status = 'waiting',
+    String? transferId,
   }) : progress = 0.0,
+       transferId =
+           transferId ??
+           '${DateTime.now().microsecondsSinceEpoch}_${name.hashCode}',
        stats = ValueNotifier(TransferStats(total: size));
 
   /// Suma bytes transferidos. Emite un nuevo [TransferStats] como mucho cada
   /// ~120 ms (o cuando [force] es true), evitando el cuello de botella de
   /// llamar a setState por cada bloque.
+  /// Bytes efectivamente enviados en el intento actual (para decidir si un
+  /// fallo al cerrar la conexión, tras mandar todo, amerita reintentar).
+  int get bytesSent => _bytes;
+
   void addBytes(int n, {bool force = false}) {
     if (!_sw.isRunning) _sw.start();
     _bytes += n;
@@ -1233,6 +1246,10 @@ class _FlashHomePageState extends State<FlashHomePage> {
       String savedFilePath = "";
       String currentFolder = ""; // G4: carpeta pedida por el emisor
       String currentSender = _t.someone; // G4: nombre del emisor (para la galería)
+      // G5: id de transferencia anunciado por el emisor (null = cabecera vieja
+      // o sin id), usado para detectar reconexiones de un mismo envío y no
+      // duplicar la entrada en la lista.
+      String? incomingId;
 
       socket.listen(
         (List<int> data) {
@@ -1261,6 +1278,10 @@ class _FlashHomePageState extends State<FlashHomePage> {
                 currentFolder = sanitizeFolderName(
                   map['folder'] as String? ?? '',
                 ); // G4
+                // Campo opcional (cabeceras viejas no lo mandan); si viniera
+                // con otro tipo, se ignora en vez de romper el parseo.
+                final rawId = map['transferId'];
+                incomingId = rawId is String ? rawId : null;
               } catch (_) {
                 // Cabecera inválida: abortar esta conexión sin romper el receptor.
                 socket.destroy();
@@ -1278,9 +1299,23 @@ class _FlashHomePageState extends State<FlashHomePage> {
                 path: savedFilePath,
                 size: expectedSize,
                 status: 'receiving',
+                transferId: incomingId,
               );
               setState(() {
-                tasks.insert(0, currentTask!);
+                // G5: si esta transferencia ya tiene una entrada previa (p.ej.
+                // una reconexión por un timeout de cierre que no debería haber
+                // reintentado), se reemplaza en el mismo lugar en vez de
+                // insertar una nueva fila duplicada en la lista.
+                final dupIndex = incomingId == null
+                    ? -1
+                    : tasks.indexWhere(
+                        (t) => t.transferId == incomingId && t.status != 'done',
+                      );
+                if (dupIndex != -1) {
+                  tasks[dupIndex] = currentTask!;
+                } else {
+                  tasks.insert(0, currentTask!);
+                }
                 statusMessage = _t.statusReceivingFrom(senderName);
               });
 
@@ -1530,7 +1565,7 @@ class _FlashHomePageState extends State<FlashHomePage> {
 
       // P1: cabecera JSON en una línea, terminada en '\n'.
       final header =
-          '${jsonEncode({'sender': senderName, 'name': task.name, 'size': task.size, 'crc32': crc, 'folder': _transferFolder})}\n';
+          '${jsonEncode({'sender': senderName, 'name': task.name, 'size': task.size, 'crc32': crc, 'folder': _transferFolder, 'transferId': task.transferId})}\n';
       socket.add(utf8.encode(header));
 
       // Optimización: leer en bloques grandes (256 KB) en vez de los ~64 KB de
@@ -1553,7 +1588,15 @@ class _FlashHomePageState extends State<FlashHomePage> {
       }
 
       await socket.flush();
-      await socket.close().timeout(const Duration(seconds: 5));
+      try {
+        await socket.close().timeout(const Duration(seconds: 5));
+      } catch (e) {
+        // Si ya se mandaron todos los bytes esperados, un fallo al cerrar
+        // prolijamente la conexión no amerita reintentar (eso reenviaría el
+        // archivo entero de cero). Solo relanzar si realmente faltó enviar.
+        if (task.bytesSent < task.size) rethrow;
+        debugPrint('Cierre prolijo falló tras enviar todo "${task.name}": $e');
+      }
     } finally {
       // destroy() en vez de close(): libera el file descriptor también si hubo
       // una excepción y el socket quedó en un estado raro.
